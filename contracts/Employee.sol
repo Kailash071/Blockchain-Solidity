@@ -5,8 +5,10 @@ pragma solidity >=0.8.2 <0.9.0;
 import {FreelanceProfile, EmployeeProfile, CreateJobListingInput, JobListing} from './types/EmployeeTypes.sol';
 
 contract DeWork {
-
-    address initialOwner;
+    uint256 constant public  LATE_PENALTY_BPS_PER_DAY = 500;
+    uint256 constant public BPS_DENOMINATOR = 10000;
+    uint256 connectFee;
+    address public owner;
 
     EmployeeProfile[] employeeProfiles;
     FreelanceProfile[] freelanceProfiles;
@@ -14,7 +16,7 @@ contract DeWork {
 
     mapping(uint256=>address) public employerIdToAddress;
     mapping(uint256=>address) public freelanceIdToAddress;
-
+    mapping(uint256=>uint256) public employerBalance;
 
     event EmployeeProfileRegistered(uint256 employerId,address caller);
     event FreelanceProfileRegistered(uint256 freelanceId,address caller);
@@ -24,9 +26,44 @@ contract DeWork {
     error DeWork_UnauthorizedEmployer(uint employerId,address caller);
     error DeWork_UnauthorizedFreelancer(uint freelancerId,address caller);
     error DeWork_InvalidJobId(uint jobId, uint employerId);
-    
-    constructor (address _initialOwner) {
-        initialOwner = _initialOwner;
+    error DeWork_NotEnoughBalance(uint employerId,uint256 employerBalance);
+    error DeWork_FreelancerIdMisMatch(uint expectedFreelancerId,uint freelancerId);
+    error DeWork_JobAlreadyPaid(uint jobId);
+    error DeWork_PaymentFreelancerFailed(address freelancer,uint256 amountSent);
+    error DeWork_NotAuthorizedOwner();
+    error DeWork_TransactionFailed(uint256 employerId);
+
+    constructor (address _owner) {
+        owner = _owner;
+    }
+
+    modifier onlyAuthorizedEmployer(uint256 employerId){
+        address employer = employerIdToAddress[employerId];
+        if( employer != msg.sender || employer == address(0)){
+            revert DeWork_UnauthorizedEmployer(employerId,msg.sender);
+        }
+        _;
+    }
+
+    modifier validateFreelanceId(uint freelancerId){
+        if(freelancerId >= getFreelanceLength() || freelanceIdToAddress[freelancerId] == address(0)){
+            revert DeWork_UnauthorizedFreelancer(freelancerId,msg.sender); 
+        }
+        _;
+    }
+
+    modifier validateJobId(uint256 jobId,uint256 employerId){
+        if(jobId >= getNumberOfCreatedJobList(employerId)){
+            revert DeWork_InvalidJobId(jobId,employerId);
+        }
+        _;
+    }
+
+    modifier  onlyAuthorizedOwner(address newOwner){
+        if(owner != msg.sender){
+            revert DeWork_NotAuthorizedOwner();
+        }
+        _;
     }
 
     function getFreelanceLength() public view returns(uint256) {
@@ -102,7 +139,7 @@ contract DeWork {
     function createJobListing(
        uint employerId,
        CreateJobListingInput calldata jobListingInput
-        ) external payable {
+        ) external payable onlyAuthorizedEmployer(employerId) {
         uint256 fixedPriceForJob = jobListingInput.fixedPriceInWei;
         
         if(msg.value != fixedPriceForJob){
@@ -117,16 +154,16 @@ contract DeWork {
             id:jobId,
             title:jobListingInput.title,
             description:jobListingInput.jobDescription,
-            deadlineTimestamp: jobListingInput.deadline,
+            deadlineTimestamp: block.timestamp + jobListingInput.deadline,
             isOpen:true,
             fixedPriceInWei:jobListingInput.fixedPriceInWei,
             hiredFreelanceId:0,
             hasHiredFreelancer:false,
             isPaid:false
         });
-
+        employerBalance[employerId] += jobListingInput.fixedPriceInWei;
         employerProfile.jobListing.push(newJob);
-        employeeProfiles[employerId].jobListing.push(newJob);
+        // employeeProfiles[employerId].jobListing.push(newJob);
     }
 
     function _getJob(uint256 employerId, uint256 jobId) internal view  returns(JobListing storage) {
@@ -139,25 +176,76 @@ contract DeWork {
         }
     }
 
-    function hireFreelancer(uint256 employerId, uint freelancerId, uint256 jobId) public {    
-        address employer = employerIdToAddress[employerId];
-
-        if( employer != msg.sender || employer == address(0)){
-            revert DeWork_UnauthorizedEmployer(employerId,msg.sender);
-        }
-
-        if(freelancerId >= getFreelanceLength() || freelanceIdToAddress[freelancerId] == address(0)){
-            revert DeWork_UnauthorizedFreelancer(freelancerId,msg.sender); 
-        }
-
+    function hireFreelancer(uint256 employerId, uint freelancerId, uint256 jobId) public onlyAuthorizedEmployer(employerId) validateFreelanceId(freelancerId) validateJobId(jobId,employerId) {    
         JobListing storage  job = _getJob(employerId,jobId);
-        
-        if(jobId >= getNumberOfCreatedJobList(employerId)){
-            revert DeWork_InvalidJobId(jobId,employerId);
-        }
+
         _requireJobIsOpen(job);
         job.hiredFreelanceId = freelancerId;
         job.hasHiredFreelancer = true;
         job.isOpen = false;
+    }
+
+    function _calculatePayment(uint256 amountToSend,uint256 jobDeadline) internal view returns(uint256){
+        if(block.timestamp <= jobDeadline){
+            return amountToSend;
+        }
+        uint delayInCompletion = block.timestamp - jobDeadline;
+      
+        uint delayInDays = (delayInCompletion + 1 days -1)/1 days;
+        uint256 deductionBps = delayInDays * LATE_PENALTY_BPS_PER_DAY;
+
+        if(deductionBps > BPS_DENOMINATOR){
+            deductionBps = BPS_DENOMINATOR;
+        }
+
+        uint256 deductionAmount = (amountToSend * deductionBps)/LATE_PENALTY_BPS_PER_DAY;
+        
+        return amountToSend - deductionAmount;
+    }
+
+    function _sendPaymentToFreelancer(address freelancer,uint256 amountToSend) internal returns(bool){
+        (bool success,) = freelancer.call{value:amountToSend}("");
+        if(success == false){
+            revert DeWork_PaymentFreelancerFailed(freelancer,amountToSend);
+        }
+        return success;
+    }
+
+    function releaseEscrowPayment(uint employerId,uint256 jobId,uint256 freelancerId) public onlyAuthorizedEmployer(employerId) validateFreelanceId(freelancerId) validateJobId(jobId,employerId) {
+        JobListing storage job = _getJob(employerId,jobId);
+        uint256 amountToSend = job.fixedPriceInWei;
+
+        if(employerBalance[employerId] < amountToSend){
+            revert DeWork_NotEnoughBalance(employerId,employerBalance[employerId]);
+        }
+        if(freelancerId != job.hiredFreelanceId){
+            revert DeWork_FreelancerIdMisMatch(job.hiredFreelanceId,freelancerId);
+        }
+        if(job.isPaid == true){
+            revert DeWork_JobAlreadyPaid(job.id);
+        }  
+
+        job.isPaid = true;
+        // employerBalance[employerId] = employerBalance[employerId] - amountToSend;
+        employerBalance[employerId] -= amountToSend;
+        uint256 paymentAmount = _calculatePayment(amountToSend,job.deadlineTimestamp);
+
+        _sendPaymentToFreelancer(freelanceIdToAddress[freelancerId],paymentAmount);
+    }
+
+    function modifyOwner(address _newOwner) external onlyAuthorizedOwner(_newOwner) {
+        owner = _newOwner;
+    }
+
+    function withdrawAmount(uint256 employerId,uint256 withdrawalAmount) external onlyAuthorizedEmployer(employerId) {
+        if(employerBalance[employerId] < withdrawalAmount){
+            revert DeWork_NotEnoughBalance(employerId,employerBalance[employerId]);
+        }
+        employerBalance[employerId] -= withdrawalAmount;
+        (bool success,) = employerIdToAddress[employerId].call{value:withdrawalAmount}("");
+        // require(success == false,"Transfer failed to employer"); //require take more gas than if
+        if(success == false){
+            revert DeWork_TransactionFailed(employerId);
+        }
     }
 }
