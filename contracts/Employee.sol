@@ -20,7 +20,11 @@ contract DeWork {
     event FreelanceProfileRegistered(uint256 freelanceId,address caller);
     
     error DeWork_IncorrectJobCreationFee(uint256 expectedFee,uint256 actualFee);
-
+    error DeWork_JobClosed(uint256 jobId);
+    error DeWork_UnauthorizedEmployer(uint employerId,address caller);
+    error DeWork_UnauthorizedFreelancer(uint freelancerId,address caller);
+    error DeWork_InvalidJobId(uint jobId, uint employerId);
+    
     constructor (address _initialOwner) {
         initialOwner = _initialOwner;
     }
@@ -87,8 +91,12 @@ contract DeWork {
         return employeeProfiles[employerId];
     }
 
-    function getCreatedJobList(uint256 employerId) public view returns(uint256){
+    function getNumberOfCreatedJobList(uint256 employerId) public view returns(uint256){
         return employeeProfiles[employerId].jobListing.length;
+    }
+
+    function getJobList(uint256 employerId) external view returns(JobListing[] memory){
+        return employeeProfiles[employerId].jobListing;
     }
 
     function createJobListing(
@@ -103,7 +111,7 @@ contract DeWork {
 
         EmployeeProfile storage employerProfile = _getEmployerProfile(employerId);
 
-        uint256 jobId = getCreatedJobList(employerId);
+        uint256 jobId = getNumberOfCreatedJobList(employerId);
 
         JobListing memory newJob = JobListing({
             id:jobId,
@@ -119,5 +127,37 @@ contract DeWork {
 
         employerProfile.jobListing.push(newJob);
         employeeProfiles[employerId].jobListing.push(newJob);
+    }
+
+    function _getJob(uint256 employerId, uint256 jobId) internal view  returns(JobListing storage) {
+        return employeeProfiles[employerId].jobListing[jobId];
+    }
+
+    function _requireJobIsOpen(JobListing memory job) internal pure{
+        if(job.isOpen != true){
+            revert DeWork_JobClosed(job.id);
+        }
+    }
+
+    function hireFreelancer(uint256 employerId, uint freelancerId, uint256 jobId) public {    
+        address employer = employerIdToAddress[employerId];
+
+        if( employer != msg.sender || employer == address(0)){
+            revert DeWork_UnauthorizedEmployer(employerId,msg.sender);
+        }
+
+        if(freelancerId >= getFreelanceLength() || freelanceIdToAddress[freelancerId] == address(0)){
+            revert DeWork_UnauthorizedFreelancer(freelancerId,msg.sender); 
+        }
+
+        JobListing storage  job = _getJob(employerId,jobId);
+        
+        if(jobId >= getNumberOfCreatedJobList(employerId)){
+            revert DeWork_InvalidJobId(jobId,employerId);
+        }
+        _requireJobIsOpen(job);
+        job.hiredFreelanceId = freelancerId;
+        job.hasHiredFreelancer = true;
+        job.isOpen = false;
     }
 }
